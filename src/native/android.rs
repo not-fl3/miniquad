@@ -131,7 +131,9 @@ enum Message {
     ActivityCreated {
         activity: OwnedGlobalRef,
     },
-    Destroy,
+    Destroy {
+        finishing: Option<bool>,
+    },
     Request(crate::native::Request),
 }
 unsafe impl Send for Message {}
@@ -162,6 +164,54 @@ fn should_destroy_surface(
     destroyed_window: *mut ndk_sys::ANativeWindow,
 ) -> bool {
     !current_window.is_null() && (destroyed_window.is_null() || destroyed_window == current_window)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopWait {
+    SleepWithoutSurface,
+    BlockForUpdate,
+    PollAndRun,
+}
+
+fn loop_wait_mode(
+    surface_present: bool,
+    sleep_without_surface: bool,
+    blocking_event_loop: bool,
+    update_requested: bool,
+) -> LoopWait {
+    if !surface_present && sleep_without_surface {
+        LoopWait::SleepWithoutSurface
+    } else if blocking_event_loop && !update_requested {
+        LoopWait::BlockForUpdate
+    } else {
+        LoopWait::PollAndRun
+    }
+}
+
+fn should_run_frame(
+    surface_present: bool,
+    sleep_without_surface: bool,
+    blocking_event_loop: bool,
+    update_requested: bool,
+) -> bool {
+    (surface_present || !sleep_without_surface) && (!blocking_event_loop || update_requested)
+}
+
+fn handle_destroy(
+    event_handler: &mut dyn EventHandler,
+    finishing: Option<bool>,
+    current_activity_is_finishing: impl FnOnce() -> bool,
+) {
+    if finishing.unwrap_or_else(current_activity_is_finishing) {
+        event_handler.quit_requested_event();
+    }
+}
+
+unsafe fn current_activity_is_finishing() -> bool {
+    !ACTIVITY.is_null() && {
+        let env = attach_jni_env();
+        ndk_utils::call_bool_method!(env, ACTIVITY, "isFinishing", "()Z") != 0
+    }
 }
 
 unsafe fn replace_activity(activity: OwnedGlobalRef) {
@@ -349,31 +399,25 @@ impl MainThreadState {
             Message::ActivityCreated { activity } => unsafe {
                 replace_activity(activity);
             },
-            Message::Destroy => {
+            Message::Destroy { finishing } => {
                 // Keep the render thread alive even when the activity finishes.
                 // Android can reuse the cached process for a later activity, or
                 // launch one right away on CLEAR_TOP or CLEAR_TASK. Exiting here
                 // races with `activityOnCreate` and forces a second `quad_main`
                 // next to process-wide globals.
-                let finishing = unsafe {
-                    !ACTIVITY.is_null() && {
-                        let env = attach_jni_env();
-                        ndk_utils::call_bool_method!(env, ACTIVITY, "isFinishing", "()Z") != 0
-                    }
-                };
-                if finishing {
-                    self.event_handler.quit_requested_event()
-                }
+                handle_destroy(&mut *self.event_handler, finishing, || unsafe {
+                    current_activity_is_finishing()
+                });
             }
             Message::Request(req) => self.process_request(req),
         }
     }
 
     fn frame(&mut self) {
+        self.update_requested = false;
         self.event_handler.update();
 
         if self.surface.is_null() == false {
-            self.update_requested = false;
             self.event_handler.draw();
 
             unsafe {
@@ -720,34 +764,43 @@ where
             .map(|sleep| Duration::from_millis(sleep as u64));
 
         loop {
-            if s.surface.is_null() {
-                match rx.recv() {
-                    Ok(msg) => s.process_message(msg),
-                    Err(_) => break,
+            match loop_wait_mode(
+                !s.surface.is_null(),
+                conf.platform.android_sleep_without_surface,
+                conf.platform.blocking_event_loop,
+                s.update_requested,
+            ) {
+                LoopWait::SleepWithoutSurface => {
+                    match rx.recv() {
+                        Ok(msg) => s.process_message(msg),
+                        Err(_) => break,
+                    }
+                    continue;
                 }
-                continue;
+                LoopWait::BlockForUpdate => {
+                    // We don't need to loop here because PollAndRun consumes all
+                    // available messages. Instead we are going to block until receiving here.
+                    match rx_recv(&rx, rx_timeout) {
+                        Ok(msg) => s.process_message(msg),
+                        // Timeout so time to do periodic update()
+                        Err(mpsc::RecvTimeoutError::Timeout) => s.update_requested = true,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                LoopWait::PollAndRun => {
+                    // process all the messages from the main thread
+                    while let Ok(msg) = rx.try_recv() {
+                        s.process_message(msg);
+                    }
+                }
             }
 
-            let block_on_wait = conf.platform.blocking_event_loop && !s.update_requested;
-
-            if block_on_wait {
-                // We don't need to loop here because the loop above consumes all
-                // available messages. Instead we are going to block until receiving here.
-
-                match rx_recv(&rx, rx_timeout) {
-                    Ok(msg) => s.process_message(msg),
-                    // Timeout so time to do periodic update()
-                    Err(mpsc::RecvTimeoutError::Timeout) => s.update_requested = true,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                // process all the messages from the main thread
-                while let Ok(msg) = rx.try_recv() {
-                    s.process_message(msg);
-                }
-            }
-
-            if !s.surface.is_null() && (!conf.platform.blocking_event_loop || s.update_requested) {
+            if should_run_frame(
+                !s.surface.is_null(),
+                conf.platform.android_sleep_without_surface,
+                conf.platform.blocking_event_loop,
+                s.update_requested,
+            ) {
                 s.frame();
             }
 
@@ -845,11 +898,22 @@ unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnPause(
 }
 
 #[no_mangle]
-unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnDestroy(
+unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnDestroy__(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
 ) {
-    send_message(Message::Destroy);
+    send_message(Message::Destroy { finishing: None });
+}
+
+#[no_mangle]
+unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnDestroy__Z(
+    _: *mut ndk_sys::JNIEnv,
+    _: ndk_sys::jobject,
+    finishing: ndk_sys::jboolean,
+) {
+    send_message(Message::Destroy {
+        finishing: Some(finishing != 0),
+    });
 }
 
 #[no_mangle]
@@ -1064,5 +1128,127 @@ mod tests {
         assert!(should_destroy_surface(first, first));
         assert!(should_destroy_surface(first, null));
         assert!(!should_destroy_surface(second, first));
+    }
+
+    struct QuitCounter {
+        quit_requested: usize,
+    }
+
+    impl EventHandler for QuitCounter {
+        fn update(&mut self) {}
+        fn draw(&mut self) {}
+        fn quit_requested_event(&mut self) {
+            self.quit_requested += 1;
+        }
+    }
+
+    #[test]
+    fn destroy_preserves_captured_finishing_flag_across_relaunch_and_recreation() {
+        let (tx, rx) = mpsc::channel();
+        MESSAGES_TX.with(|slot| *slot.borrow_mut() = Some(tx));
+        let mut handler = QuitCounter { quit_requested: 0 };
+
+        // Foreground relaunch: the replacement activity already took over
+        // ACTIVITY (so current_activity_is_finishing() is false) before the
+        // finishing activity's onDestroy arrives.
+        unsafe {
+            Java_quad_1native_QuadNative_activityOnDestroy__Z(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                1,
+            );
+        }
+        match rx.recv() {
+            Ok(Message::Destroy { finishing }) => {
+                assert_eq!(finishing, Some(true));
+                handle_destroy(&mut handler, finishing, || false);
+            }
+            other => panic!("unexpected message: {:?}", other),
+        }
+        assert_eq!(handler.quit_requested, 1);
+
+        // Configuration or "Don't keep activities" recreation: the destroyed
+        // activity is not finishing, so quit_requested_event must not fire.
+        unsafe {
+            Java_quad_1native_QuadNative_activityOnDestroy__Z(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        match rx.recv() {
+            Ok(Message::Destroy { finishing }) => {
+                assert_eq!(finishing, Some(false));
+                handle_destroy(&mut handler, finishing, || true);
+            }
+            other => panic!("unexpected message: {:?}", other),
+        }
+        assert_eq!(handler.quit_requested, 1);
+
+        // Legacy 0-arg JNI entry point falls back to the current activity's
+        // isFinishing() state.
+        unsafe {
+            Java_quad_1native_QuadNative_activityOnDestroy__(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        match rx.recv() {
+            Ok(Message::Destroy { finishing }) => {
+                assert_eq!(finishing, None);
+                handle_destroy(&mut handler, finishing, || false);
+                assert_eq!(handler.quit_requested, 1);
+                handle_destroy(&mut handler, finishing, || true);
+                assert_eq!(handler.quit_requested, 2);
+            }
+            other => panic!("unexpected message: {:?}", other),
+        }
+
+        MESSAGES_TX.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[test]
+    fn loop_policy_preserves_background_updates_by_default_and_sleeps_when_opted_in() {
+        assert!(!crate::conf::Platform::default().android_sleep_without_surface);
+
+        // Default (sleep_without_surface = false) keeps background update()
+        // running, including blocking_event_loop wakeups from schedule_update()
+        // or sleep_interval_ms.
+        assert_eq!(loop_wait_mode(false, false, false, false), LoopWait::PollAndRun);
+        assert!(should_run_frame(false, false, false, false));
+
+        assert_eq!(
+            loop_wait_mode(false, false, true, false),
+            LoopWait::BlockForUpdate
+        );
+        assert!(!should_run_frame(false, false, true, false));
+
+        assert_eq!(loop_wait_mode(false, false, true, true), LoopWait::PollAndRun);
+        assert!(should_run_frame(false, false, true, true));
+
+        // Opting in (sleep_without_surface = true) sleeps until a surface
+        // returns and skips update() even if an update was scheduled.
+        assert_eq!(
+            loop_wait_mode(false, true, false, false),
+            LoopWait::SleepWithoutSurface
+        );
+        assert!(!should_run_frame(false, true, false, false));
+
+        assert_eq!(
+            loop_wait_mode(false, true, true, true),
+            LoopWait::SleepWithoutSurface
+        );
+        assert!(!should_run_frame(false, true, true, true));
+
+        // Once a surface is present, both modes follow blocking_event_loop.
+        assert_eq!(loop_wait_mode(true, true, false, false), LoopWait::PollAndRun);
+        assert!(should_run_frame(true, true, false, false));
+        assert_eq!(
+            loop_wait_mode(true, true, true, false),
+            LoopWait::BlockForUpdate
+        );
+        assert!(!should_run_frame(true, true, true, false));
+        assert_eq!(loop_wait_mode(true, true, true, true), LoopWait::PollAndRun);
+        assert!(should_run_frame(true, true, true, true));
     }
 }

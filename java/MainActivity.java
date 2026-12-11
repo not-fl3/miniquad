@@ -301,7 +301,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
 
-        QuadNative.activityOnDestroy();
+        QuadNative.activityOnDestroy(isFinishing());
     }
 
     @Override

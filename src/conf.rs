@@ -181,6 +181,13 @@ pub struct Platform {
     /// Whether to automatically setup the panic hook for Android.
     /// Set this to false if your app does its own panic_hook setup to avoid conflicts.
     pub android_panic_hook: bool,
+
+    /// If `true`, on Android the render thread sleeps on incoming messages and
+    /// skips [`EventHandler::update`](crate::EventHandler::update) while there
+    /// is no rendering surface, waking again once a surface is created.
+    ///
+    /// Defaults to `false`, preserving background `update()` calls.
+    pub android_sleep_without_surface: bool,
 }
 
 impl Default for Platform {
@@ -197,6 +204,7 @@ impl Default for Platform {
             wayland_decorations: WaylandDecorations::default(),
             linux_wm_class: "miniquad-application",
             android_panic_hook: true,
+            android_sleep_without_surface: false,
         }
     }
 }
