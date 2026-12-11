@@ -38,6 +38,57 @@ extern "C" {
     fn quad_main();
 }
 
+#[derive(Debug)]
+struct OwnedNativeWindow(*mut ndk_sys::ANativeWindow);
+
+unsafe impl Send for OwnedNativeWindow {}
+
+impl OwnedNativeWindow {
+    fn as_ptr(&self) -> *mut ndk_sys::ANativeWindow {
+        self.0
+    }
+
+    fn into_raw(mut self) -> *mut ndk_sys::ANativeWindow {
+        let raw = self.0;
+        self.0 = std::ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for OwnedNativeWindow {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ndk_sys::ANativeWindow_release(self.0) };
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OwnedGlobalRef(ndk_sys::jobject);
+
+unsafe impl Send for OwnedGlobalRef {}
+
+impl OwnedGlobalRef {
+    fn into_raw(mut self) -> ndk_sys::jobject {
+        let raw = self.0;
+        self.0 = std::ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for OwnedGlobalRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                if !VM.is_null() {
+                    let env = attach_jni_env();
+                    (**env).DeleteGlobalRef.unwrap()(env, self.0);
+                }
+            }
+        }
+    }
+}
+
 /// Short recap on how miniquad on Android works
 /// There is a MainActivity, a normal Java activity
 /// It creates a View and pass a reference to a view to rust.
@@ -55,9 +106,11 @@ enum Message {
         height: i32,
     },
     SurfaceCreated {
-        window: *mut ndk_sys::ANativeWindow,
+        window: OwnedNativeWindow,
     },
-    SurfaceDestroyed,
+    SurfaceDestroyed {
+        window: OwnedNativeWindow,
+    },
     Touch {
         phase: TouchPhase,
         touch_id: u64,
@@ -76,7 +129,7 @@ enum Message {
     Pause,
     Resume,
     ActivityCreated {
-        activity: ndk_sys::jobject,
+        activity: OwnedGlobalRef,
     },
     Destroy,
     Request(crate::native::Request),
@@ -87,11 +140,36 @@ thread_local! {
     static MESSAGES_TX: RefCell<Option<mpsc::Sender<Message>>> = RefCell::new(None);
 }
 
-fn send_message(message: Message) {
-    MESSAGES_TX.with(|tx| {
-        let mut tx = tx.borrow_mut();
-        tx.as_mut().unwrap().send(message).unwrap();
-    })
+fn try_send<T>(slot: &mut Option<mpsc::Sender<T>>, message: T) -> Result<(), T> {
+    match slot.as_ref() {
+        Some(sender) => match sender.send(message) {
+            Ok(()) => Ok(()),
+            Err(mpsc::SendError(message)) => {
+                *slot = None;
+                Err(message)
+            }
+        },
+        None => Err(message),
+    }
+}
+
+fn send_message(message: Message) -> bool {
+    MESSAGES_TX.with(|tx| try_send(&mut tx.borrow_mut(), message).is_ok())
+}
+
+fn should_destroy_surface(
+    current_window: *mut ndk_sys::ANativeWindow,
+    destroyed_window: *mut ndk_sys::ANativeWindow,
+) -> bool {
+    !current_window.is_null() && (destroyed_window.is_null() || destroyed_window == current_window)
+}
+
+unsafe fn replace_activity(activity: OwnedGlobalRef) {
+    let env = attach_jni_env();
+    if !ACTIVITY.is_null() {
+        (**env).DeleteGlobalRef.unwrap()(env, ACTIVITY);
+    }
+    ACTIVITY = activity.into_raw();
 }
 
 /// A global reference to the activity the app runs in. Replaced on the
@@ -150,49 +228,54 @@ struct MainThreadState {
     surface: egl::EGLSurface,
     window: *mut ndk_sys::ANativeWindow,
     event_handler: Box<dyn EventHandler>,
-    quit: bool,
     update_requested: bool,
     keymods: KeyMods,
 }
 
 impl MainThreadState {
     unsafe fn destroy_surface(&mut self) {
-        (self.libegl.eglMakeCurrent)(
-            self.egl_display,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-        (self.libegl.eglDestroySurface)(self.egl_display, self.surface);
-        self.surface = std::ptr::null_mut();
-    }
-
-    unsafe fn update_surface(&mut self, window: *mut ndk_sys::ANativeWindow) {
+        if !self.surface.is_null() {
+            (self.libegl.eglMakeCurrent)(
+                self.egl_display,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            (self.libegl.eglDestroySurface)(self.egl_display, self.surface);
+            self.surface = std::ptr::null_mut();
+        }
         if !self.window.is_null() {
             ndk_sys::ANativeWindow_release(self.window);
+            self.window = std::ptr::null_mut();
         }
-        self.window = window;
-        if self.surface.is_null() == false {
-            self.destroy_surface();
-        }
+    }
 
-        self.surface = (self.libegl.eglCreateWindowSurface)(
+    unsafe fn update_surface(&mut self, window: OwnedNativeWindow) {
+        self.destroy_surface();
+        let raw_window = window.into_raw();
+
+        let surface = (self.libegl.eglCreateWindowSurface)(
             self.egl_display,
             self.egl_config,
-            window as _,
+            raw_window as _,
             std::ptr::null_mut(),
         );
+        if surface.is_null() {
+            ndk_sys::ANativeWindow_release(raw_window);
+            console_error(b"eglCreateWindowSurface failed\0".as_ptr() as _);
+            return;
+        }
 
-        assert!(!self.surface.is_null());
+        if (self.libegl.eglMakeCurrent)(self.egl_display, surface, surface, self.egl_context) == 0 {
+            (self.libegl.eglDestroySurface)(self.egl_display, surface);
+            ndk_sys::ANativeWindow_release(raw_window);
+            console_error(b"eglMakeCurrent failed\0".as_ptr() as _);
+            return;
+        }
 
-        let res = (self.libegl.eglMakeCurrent)(
-            self.egl_display,
-            self.surface,
-            self.surface,
-            self.egl_context,
-        );
-
-        assert!(res != 0);
+        self.window = raw_window;
+        self.surface = surface;
+        self.update_requested = true;
     }
 
     fn process_message(&mut self, msg: Message) {
@@ -200,8 +283,12 @@ impl MainThreadState {
             Message::SurfaceCreated { window } => unsafe {
                 self.update_surface(window);
             },
-            Message::SurfaceDestroyed => unsafe {
-                self.destroy_surface();
+            Message::SurfaceDestroyed { window } => unsafe {
+                // Ignore a stale destroy from an earlier activity's surface
+                // arriving after the new activity's surface was created.
+                if should_destroy_surface(self.window, window.as_ptr()) {
+                    self.destroy_surface();
+                }
             },
             Message::SurfaceChanged { width, height } => {
                 {
@@ -250,7 +337,7 @@ impl MainThreadState {
             }
             Message::Pause => self.event_handler.window_minimized_event(),
             Message::Resume => {
-                if FULLSCREEN.load(Ordering::Relaxed) {
+                if FULLSCREEN.load(Ordering::Relaxed) && !unsafe { ACTIVITY.is_null() } {
                     unsafe {
                         let env = attach_jni_env();
                         set_full_screen(env, ACTIVITY, true);
@@ -260,20 +347,21 @@ impl MainThreadState {
                 self.event_handler.window_restored_event()
             }
             Message::ActivityCreated { activity } => unsafe {
-                let env = attach_jni_env();
-                (**env).DeleteGlobalRef.unwrap()(env, ACTIVITY);
-                ACTIVITY = activity;
+                replace_activity(activity);
             },
             Message::Destroy => {
-                // Android also destroys an activity it's about to recreate, after a
-                // configuration change the activity doesn't handle itself or under
-                // "Don't keep activities". The app keeps running for the new one.
+                // Keep the render thread alive even when the activity finishes.
+                // Android can reuse the cached process for a later activity, or
+                // launch one right away on CLEAR_TOP or CLEAR_TASK. Exiting here
+                // races with `activityOnCreate` and forces a second `quad_main`
+                // next to process-wide globals.
                 let finishing = unsafe {
-                    let env = attach_jni_env();
-                    ndk_utils::call_bool_method!(env, ACTIVITY, "isFinishing", "()Z") != 0
+                    !ACTIVITY.is_null() && {
+                        let env = attach_jni_env();
+                        ndk_utils::call_bool_method!(env, ACTIVITY, "isFinishing", "()Z") != 0
+                    }
                 };
                 if finishing {
-                    self.quit = true;
                     self.event_handler.quit_requested_event()
                 }
             }
@@ -303,14 +391,18 @@ impl MainThreadState {
             }
             SetFullscreen(fullscreen) => {
                 unsafe {
-                    let env = attach_jni_env();
-                    set_full_screen(env, ACTIVITY, fullscreen);
+                    if !ACTIVITY.is_null() {
+                        let env = attach_jni_env();
+                        set_full_screen(env, ACTIVITY, fullscreen);
+                    }
                 }
                 FULLSCREEN.store(fullscreen, Ordering::Relaxed);
             }
             ShowKeyboard(show) => unsafe {
-                let env = attach_jni_env();
-                ndk_utils::call_void_method!(env, ACTIVITY, "showKeyboard", "(Z)V", show as i32);
+                if !ACTIVITY.is_null() {
+                    let env = attach_jni_env();
+                    ndk_utils::call_void_method!(env, ACTIVITY, "showKeyboard", "(Z)V", show as i32);
+                }
             },
             SetImePosition { .. } => {
                 // IME position control not applicable on Android
@@ -352,6 +444,48 @@ pub unsafe fn attach_jni_env() -> *mut ndk_sys::JNIEnv {
     assert!(res == 0);
 
     env
+}
+
+unsafe fn detach_jni_env() {
+    if VM.is_null() {
+        return;
+    }
+    let mut env: *mut std::ffi::c_void = std::ptr::null_mut();
+    let get_env = (**VM).GetEnv.unwrap();
+    if get_env(VM, &mut env, ndk_sys::JNI_VERSION_1_6 as _) == 0 {
+        (**VM).DetachCurrentThread.unwrap()(VM);
+    }
+}
+
+unsafe fn wait_for_surface(
+    rx: &mpsc::Receiver<Message>,
+) -> Option<(OwnedNativeWindow, f32, f32)> {
+    let mut window: Option<OwnedNativeWindow> = None;
+    loop {
+        match rx.recv() {
+            Ok(Message::SurfaceCreated { window: new_window }) => {
+                window = Some(new_window);
+            }
+            Ok(Message::SurfaceDestroyed { window: destroyed }) => {
+                if window
+                    .as_ref()
+                    .is_some_and(|current| should_destroy_surface(current.as_ptr(), destroyed.as_ptr()))
+                {
+                    window = None;
+                }
+            }
+            Ok(Message::SurfaceChanged { width, height }) => {
+                if let Some(window) = window.take() {
+                    return Some((window, width as f32, height as f32));
+                }
+            }
+            Ok(Message::ActivityCreated { activity }) => {
+                replace_activity(activity);
+            }
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 /// `Resources.getDisplayMetrics().density` — 1.0 = mdpi, 2.0 = xhdpi,
@@ -413,6 +547,9 @@ impl AndroidClipboard {
 impl crate::native::Clipboard for AndroidClipboard {
     fn get(&mut self) -> Option<String> {
         unsafe {
+            if VM.is_null() || ACTIVITY.is_null() {
+                return None;
+            }
             let env = attach_jni_env();
 
             let text = ndk_utils::call_object_method!(
@@ -433,6 +570,9 @@ impl crate::native::Clipboard for AndroidClipboard {
     fn set(&mut self, data: &str) {
         let data = std::ffi::CString::new(data).unwrap();
         unsafe {
+            if VM.is_null() || ACTIVITY.is_null() {
+                return;
+            }
             let env = attach_jni_env();
 
             let new_string_utf = (**env).NewStringUTF.unwrap();
@@ -486,25 +626,12 @@ where
     thread::spawn(move || {
         let mut libegl = LibEgl::try_load().expect("Cant load LibEGL");
 
-        // skip all the messages until android will be able to actually open a window
-        //
-        // sometimes before launching an app android will show a permission dialog
-        // it is important to create GL context only after a first SurfaceChanged
-        let window = 'a: loop {
-            match rx.try_recv() {
-                Ok(Message::SurfaceCreated { window }) => {
-                    break 'a window;
-                }
-                _ => {}
-            }
-        };
-        let (screen_width, screen_height) = 'a: loop {
-            match rx.try_recv() {
-                Ok(Message::SurfaceChanged { width, height }) => {
-                    break 'a (width as f32, height as f32);
-                }
-                _ => {}
-            }
+        // Wait until Android opens a live surface. Before launching an app,
+        // Android may show a permission dialog or recreate the activity, so
+        // create the GL context only after SurfaceCreated and SurfaceChanged.
+        let Some((mut window, mut screen_width, mut screen_height)) = wait_for_surface(&rx) else {
+            detach_jni_env();
+            return;
         };
 
         let (egl_context, egl_config, egl_display) = crate::native::egl::create_egl_context(
@@ -523,19 +650,44 @@ where
             (libegl.eglGetProcAddress)(name.as_ptr() as _)
         });
 
-        let surface = (libegl.eglCreateWindowSurface)(
-            egl_display,
-            egl_config,
-            window as _,
-            std::ptr::null_mut(),
-        );
-
-        if (libegl.eglMakeCurrent)(egl_display, surface, surface, egl_context) == 0 {
-            panic!();
-        }
+        let (window, surface) = loop {
+            let surface = (libegl.eglCreateWindowSurface)(
+                egl_display,
+                egl_config,
+                window.as_ptr() as _,
+                std::ptr::null_mut(),
+            );
+            if !surface.is_null()
+                && (libegl.eglMakeCurrent)(egl_display, surface, surface, egl_context) != 0
+            {
+                break (window.into_raw(), surface);
+            }
+            if !surface.is_null() {
+                (libegl.eglDestroySurface)(egl_display, surface);
+            }
+            console_error(
+                b"Failed to bind initial EGL surface; waiting for next surface\0".as_ptr() as _,
+            );
+            drop(window);
+            match wait_for_surface(&rx) {
+                Some((next_window, next_width, next_height)) => {
+                    window = next_window;
+                    screen_width = next_width;
+                    screen_height = next_height;
+                }
+                None => {
+                    (libegl.eglDestroyContext)(egl_display, egl_context);
+                    (libegl.eglTerminate)(egl_display);
+                    detach_jni_env();
+                    return;
+                }
+            }
+        };
 
         let clipboard = Box::new(AndroidClipboard::new());
-        let tx_fn = Box::new(move |req| tx.send(Message::Request(req)).unwrap());
+        let tx_fn = Box::new(move |req| {
+            let _ = tx.send(Message::Request(req));
+        });
         let density = query_display_density();
         crate::set_or_replace_display(NativeDisplayData {
             high_dpi: conf.high_dpi,
@@ -553,7 +705,6 @@ where
             surface,
             window,
             event_handler,
-            quit: false,
             update_requested: true,
             keymods: KeyMods {
                 shift: false,
@@ -568,7 +719,15 @@ where
             .sleep_interval_ms
             .map(|sleep| Duration::from_millis(sleep as u64));
 
-        while !s.quit {
+        loop {
+            if s.surface.is_null() {
+                match rx.recv() {
+                    Ok(msg) => s.process_message(msg),
+                    Err(_) => break,
+                }
+                continue;
+            }
+
             let block_on_wait = conf.platform.blocking_event_loop && !s.update_requested;
 
             if block_on_wait {
@@ -579,7 +738,7 @@ where
                     Ok(msg) => s.process_message(msg),
                     // Timeout so time to do periodic update()
                     Err(mpsc::RecvTimeoutError::Timeout) => s.update_requested = true,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => panic!(),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
                 // process all the messages from the main thread
@@ -588,22 +747,17 @@ where
                 }
             }
 
-            if !conf.platform.blocking_event_loop || s.update_requested {
+            if !s.surface.is_null() && (!conf.platform.blocking_event_loop || s.update_requested) {
                 s.frame();
             }
 
             thread::yield_now();
         }
 
-        (s.libegl.eglMakeCurrent)(
-            s.egl_display,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-        (s.libegl.eglDestroySurface)(s.egl_display, s.surface);
+        s.destroy_surface();
         (s.libegl.eglDestroyContext)(s.egl_display, s.egl_context);
         (s.libegl.eglTerminate)(s.egl_display);
+        detach_jni_env();
     });
 }
 
@@ -640,22 +794,37 @@ pub unsafe extern "C" fn Java_quad_1native_QuadNative_activityOnCreate(
     activity: ndk_sys::jobject,
 ) {
     let env = attach_jni_env();
-    let activity = (**env).NewGlobalRef.unwrap()(env, activity);
-    // A recreated activity takes over the running app. Only a first activity,
-    // or one that follows an app that quit, starts a new one.
-    let taken_over = MESSAGES_TX.with(|tx| {
-        tx.borrow()
-            .as_ref()
-            .is_some_and(|tx| tx.send(Message::ActivityCreated { activity }).is_ok())
+    let activity_ref = OwnedGlobalRef((**env).NewGlobalRef.unwrap()(env, activity));
+    // A recreated or newly launched activity in the same process takes over
+    // the running app. Only a first activity, or one that follows a render
+    // thread that exited, starts a new one.
+    let result = MESSAGES_TX.with(|tx| {
+        try_send(
+            &mut tx.borrow_mut(),
+            Message::ActivityCreated {
+                activity: activity_ref,
+            },
+        )
     });
-    if !taken_over {
-        ACTIVITY = activity;
-        quad_main();
-    } else if FULLSCREEN.load(Ordering::Relaxed) {
-        // Before its window opens, as `run` does for the first activity. Made
-        // fullscreen on resume instead, it kept an opaque 3-button navigation
-        // bar on Android 15.
-        set_full_screen(env, activity, true);
+    match result {
+        Ok(()) => {
+            if FULLSCREEN.load(Ordering::Relaxed) {
+                // Before its window opens, as `run` does for the first activity. Made
+                // fullscreen on resume instead, it kept an opaque 3-button navigation
+                // bar on Android 15.
+                set_full_screen(env, activity, true);
+            }
+        }
+        Err(Message::ActivityCreated {
+            activity: activity_ref,
+        }) => {
+            if !ACTIVITY.is_null() {
+                (**env).DeleteGlobalRef.unwrap()(env, ACTIVITY);
+            }
+            ACTIVITY = activity_ref.into_raw();
+            quad_main();
+        }
+        Err(_) => unreachable!(),
     }
 }
 
@@ -689,16 +858,32 @@ extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceCreated(
     _: ndk_sys::jobject,
     surface: ndk_sys::jobject,
 ) {
+    if surface.is_null() {
+        return;
+    }
     let window = unsafe { create_native_window(surface) };
-    send_message(Message::SurfaceCreated { window });
+    if window.is_null() {
+        return;
+    }
+    send_message(Message::SurfaceCreated {
+        window: OwnedNativeWindow(window),
+    });
 }
 
 #[no_mangle]
 extern "C" fn Java_quad_1native_QuadNative_surfaceOnSurfaceDestroyed(
     _: *mut ndk_sys::JNIEnv,
     _: ndk_sys::jobject,
+    surface: ndk_sys::jobject,
 ) {
-    send_message(Message::SurfaceDestroyed);
+    let window = if surface.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { create_native_window(surface) }
+    };
+    send_message(Message::SurfaceDestroyed {
+        window: OwnedNativeWindow(window),
+    });
 }
 
 #[no_mangle]
@@ -795,6 +980,9 @@ extern "C" {
 }
 
 pub(crate) unsafe fn load_asset(filepath: *const ::core::ffi::c_char, out: *mut android_asset) {
+    if VM.is_null() || ACTIVITY.is_null() {
+        return;
+    }
     let env = attach_jni_env();
 
     let get_method_id = (**env).GetMethodID.unwrap();
@@ -821,5 +1009,60 @@ pub(crate) unsafe fn load_asset(filepath: *const ::core::ffi::c_char, out: *mut 
 
         (*out).content_length = length as _;
         (*out).content = buffer as _;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_send_handles_missing_and_disconnected_receiver() {
+        let mut slot: Option<mpsc::Sender<u32>> = None;
+        assert_eq!(try_send(&mut slot, 1), Err(1));
+        assert!(slot.is_none());
+
+        let (tx, rx) = mpsc::channel();
+        slot = Some(tx);
+        assert_eq!(try_send(&mut slot, 2), Ok(()));
+        assert_eq!(rx.recv(), Ok(2));
+
+        drop(rx);
+        assert_eq!(try_send(&mut slot, 3), Err(3));
+        assert!(slot.is_none());
+        assert_eq!(try_send(&mut slot, 4), Err(4));
+
+        let (tx2, rx2) = mpsc::channel();
+        slot = Some(tx2);
+        assert_eq!(try_send(&mut slot, 5), Ok(()));
+        assert_eq!(rx2.recv(), Ok(5));
+    }
+
+    #[test]
+    fn send_message_does_not_panic_when_channel_is_missing_or_closed() {
+        MESSAGES_TX.with(|tx| *tx.borrow_mut() = None);
+        assert!(!send_message(Message::Resume));
+
+        let (tx, rx) = mpsc::channel();
+        MESSAGES_TX.with(|slot| *slot.borrow_mut() = Some(tx));
+        assert!(send_message(Message::Resume));
+        assert!(matches!(rx.recv(), Ok(Message::Resume)));
+
+        drop(rx);
+        assert!(!send_message(Message::Resume));
+        assert!(MESSAGES_TX.with(|slot| slot.borrow().is_none()));
+    }
+
+    #[test]
+    fn should_destroy_surface_ignores_stale_windows() {
+        let null = std::ptr::null_mut();
+        let first = 0x1000 as *mut ndk_sys::ANativeWindow;
+        let second = 0x2000 as *mut ndk_sys::ANativeWindow;
+
+        assert!(!should_destroy_surface(null, null));
+        assert!(!should_destroy_surface(null, first));
+        assert!(should_destroy_surface(first, first));
+        assert!(should_destroy_surface(first, null));
+        assert!(!should_destroy_surface(second, first));
     }
 }
