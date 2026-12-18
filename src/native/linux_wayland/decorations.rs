@@ -189,10 +189,15 @@ unsafe extern "C" fn xdg_surface_handle_configure(
         extensions::xdg_shell::xdg_surface::ack_configure,
         serial
     );
-    wl_request!(payload.client, payload.surface, WL_SURFACE_COMMIT)
+    // The next frame commits, with a buffer of the new size
+    payload.update_requested = true;
 }
 
-unsafe extern "C" fn handle_configure(data: *mut std::ffi::c_void, width: i32, height: i32) {
+pub(super) unsafe extern "C" fn handle_configure(
+    data: *mut std::ffi::c_void,
+    width: i32,
+    height: i32,
+) {
     assert!(!data.is_null());
     let payload: &mut WaylandPayload = &mut *(data as *mut _);
 
