@@ -1230,6 +1230,14 @@ where
                         display.set_fullscreen(full);
                     }
                     Request::ScheduleUpdate => display.update_requested = true,
+                    Request::SetWindowSize {
+                        new_width,
+                        new_height,
+                    } => decorations::handle_configure(
+                        &mut display as *mut _ as _,
+                        new_width as _,
+                        new_height as _,
+                    ),
                     Request::SetMouseCursor(icon) => {
                         cursor_icon = icon;
                         display
