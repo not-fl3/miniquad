@@ -17,7 +17,7 @@ use {
         native_display,
     },
     std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         os::raw::c_void,
         sync::{mpsc, Arc, Mutex},
     },
@@ -29,8 +29,7 @@ use {
 // `did_finish_launching_with_options` run on the main thread, so
 // `thread_local` storage is sound.
 thread_local! {
-    static PENDING_SCENE_VIEW_AND_CTRL: RefCell<Option<(ObjcId, ObjcId)>> =
-        RefCell::new(None);
+    static PENDING_ROOT_CONTROLLER: Cell<Option<ObjcId>> = const { Cell::new(None) };
 }
 
 struct MainThreadState {
@@ -579,8 +578,6 @@ pub fn define_app_delegate() -> *const Class {
                 )
             };
 
-            // Window creation defers to `scene_will_connect`; view +
-            // view_ctrl built now so the render thread has them ready.
             let view = match conf.platform.apple_gfx_api {
                 AppleGfxApi::OpenGl => {
                     create_opengl_view(screen_rect, conf.sample_count, conf.high_dpi)
@@ -665,10 +662,7 @@ pub fn define_app_delegate() -> *const Class {
             (*view.view_dlg).set_ivar("display_ptr", payload_ptr);
             (*textfield_dlg).set_ivar("display_ptr", payload_ptr);
 
-            // Stash view + view_ctrl for `scene_will_connect` to adopt
-            // into a freshly-created `initWithWindowScene:` window.
-            PENDING_SCENE_VIEW_AND_CTRL
-                .with(|cell| *cell.borrow_mut() = Some((view.view, view.view_ctrl)));
+            PENDING_ROOT_CONTROLLER.with(|pending| pending.set(Some(view.view_ctrl)));
 
             let notification_center: ObjcId =
                 msg_send![class!(NSNotificationCenter), defaultCenter];
@@ -717,16 +711,14 @@ pub fn define_app_delegate() -> *const Class {
                 return;
             }
 
-            let (view, view_ctrl) =
-                match PENDING_SCENE_VIEW_AND_CTRL.with(|cell| cell.borrow_mut().take()) {
-                    Some(pair) => pair,
-                    None => return,
-                };
+            let Some(controller) = PENDING_ROOT_CONTROLLER.with(Cell::take) else {
+                return;
+            };
 
             let window: ObjcId = msg_send![class!(UIWindow), alloc];
             let window: ObjcId = msg_send![window, initWithWindowScene: scene];
-            msg_send_![window, addSubview: view];
-            msg_send_![window, setRootViewController: view_ctrl];
+            // Adding the view separately starts a second appearance transition.
+            msg_send_![window, setRootViewController: controller];
             msg_send_![window, makeKeyAndVisible];
         }
     }
