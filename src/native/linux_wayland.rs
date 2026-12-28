@@ -814,15 +814,17 @@ unsafe fn apply_scale(payload: &mut WaylandPayload, factor: i32) {
                 (decorations::fallback::Decorations::BAR_HEIGHT + decorations::fallback::Decorations::WIDTH) * factor;
             fallback.resize(&mut payload.client, logical_w, logical_h);
         }
+        let window_width = window_width.max(factor);
+        let window_height = window_height.max(factor);
         (payload.egl.wl_egl_window_resize)(payload.egl_window, window_width, window_height, 0, 0);
-        (payload.client.wl_display_dispatch_pending)(payload.display);
+        // Leave WL_SURFACE_SET_BUFFER_SCALE pending so it commits atomically with the
+        // resized EGL buffer on the next eglSwapBuffers() instead of tripping invalid_size.
         wl_request!(
             payload.client,
             payload.surface,
             WL_SURFACE_SET_BUFFER_SCALE,
             factor
         );
-        wl_request!(payload.client, payload.surface, WL_SURFACE_COMMIT);
         if let Some(WaylandEvent::Resize(width, height)) = payload.events.last_mut() {
             *width = screen_width as _;
             *height = screen_height as _;
