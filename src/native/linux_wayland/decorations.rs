@@ -320,7 +320,7 @@ static mut XDG_SURFACE_LISTENER: xdg_surface_listener = xdg_surface_listener {
 
 /// This module is drawing some sort of a window border, just for GNOME
 /// looks horrible, doesn't fit OS theme at all, but better than nothing
-mod fallback {
+pub(super) mod fallback {
     use crate::{
         native::linux_wayland::{
             extensions::viewporter::{wp_viewport, wp_viewport_interface, wp_viewporter},

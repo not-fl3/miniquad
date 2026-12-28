@@ -64,6 +64,8 @@ struct WaylandPayload {
     keyboard_context: KeyboardContext,
     drag_n_drop: drag_n_drop::WaylandDnD,
     update_requested: bool,
+    output_scales: Vec<(*mut wl_output, i32)>,
+    entered_outputs: Vec<*mut wl_output>,
 }
 
 impl WaylandPayload {
@@ -454,6 +456,7 @@ static mut KEYBOARD_LISTENER: wl_keyboard_listener = wl_keyboard_listener::dummy
 static mut POINTER_LISTENER: wl_pointer_listener = wl_pointer_listener::dummy();
 static mut TOUCH_LISTENER: wl_touch_listener = wl_touch_listener::dummy();
 static mut OUTPUT_LISTENER: wl_output_listener = wl_output_listener::dummy();
+static mut SURFACE_LISTENER: wl_surface_listener = wl_surface_listener::dummy();
 static mut DATA_DEVICE_LISTENER: wl_data_device_listener = wl_data_device_listener::dummy();
 static mut DATA_OFFER_LISTENER: wl_data_offer_listener = wl_data_offer_listener::dummy();
 static mut XDG_WM_BASE_LISTENER: extensions::xdg_shell::xdg_wm_base_listener =
@@ -784,18 +787,114 @@ unsafe extern "C" fn relative_pointer_handle_relative_motion(
     }
 }
 
+unsafe fn apply_scale(payload: &mut WaylandPayload, factor: i32) {
+    let factor = factor.max(1);
+    let (logical_w, logical_h, screen_width, screen_height) = {
+        let mut d = crate::native_display().lock().unwrap();
+        if !d.high_dpi || d.dpi_scale as i32 == factor {
+            return;
+        }
+        let old_scale = (d.dpi_scale as i32).max(1);
+        let logical_w = (d.screen_width / old_scale).max(1);
+        let logical_h = (d.screen_height / old_scale).max(1);
+        let screen_width = logical_w * factor;
+        let screen_height = logical_h * factor;
+        d.dpi_scale = factor as f32;
+        d.screen_width = screen_width;
+        d.screen_height = screen_height;
+        (logical_w, logical_h, screen_width, screen_height)
+    };
+
+    if !payload.egl_window.is_null() {
+        let mut window_width = screen_width;
+        let mut window_height = screen_height;
+        if let decorations::Decorations::Fallback(fallback) = &payload.decorations {
+            window_width -= decorations::fallback::Decorations::WIDTH * 2 * factor;
+            window_height -=
+                (decorations::fallback::Decorations::BAR_HEIGHT + decorations::fallback::Decorations::WIDTH) * factor;
+            fallback.resize(&mut payload.client, logical_w, logical_h);
+        }
+        let window_width = window_width.max(factor);
+        let window_height = window_height.max(factor);
+        (payload.egl.wl_egl_window_resize)(payload.egl_window, window_width, window_height, 0, 0);
+        // Leave WL_SURFACE_SET_BUFFER_SCALE pending so it commits atomically with the
+        // resized EGL buffer on the next eglSwapBuffers() instead of tripping invalid_size.
+        wl_request!(
+            payload.client,
+            payload.surface,
+            WL_SURFACE_SET_BUFFER_SCALE,
+            factor
+        );
+        if let Some(WaylandEvent::Resize(width, height)) = payload.events.last_mut() {
+            *width = screen_width as _;
+            *height = screen_height as _;
+        } else {
+            payload
+                .events
+                .push(WaylandEvent::Resize(screen_width as _, screen_height as _));
+        }
+    }
+}
+
+unsafe fn recompute_scale_from_outputs(payload: &mut WaylandPayload) {
+    let target_scale = if !payload.entered_outputs.is_empty() {
+        payload
+            .output_scales
+            .iter()
+            .filter(|(out, _)| payload.entered_outputs.contains(out))
+            .map(|(_, s)| *s)
+            .max()
+    } else {
+        payload.output_scales.iter().map(|(_, s)| *s).max()
+    };
+    if let Some(factor) = target_scale {
+        apply_scale(payload, factor);
+    }
+}
+
 unsafe extern "C" fn output_handle_scale(
-    _data: *mut std::ffi::c_void,
-    _output: *mut wl_output,
+    data: *mut std::ffi::c_void,
+    output: *mut wl_output,
     factor: core::ffi::c_int,
 ) {
-    let mut d = crate::native_display().try_lock().unwrap();
-    if d.high_dpi {
-        let dpi_scale = d.dpi_scale as i32;
-        d.screen_width = d.screen_width / dpi_scale * factor;
-        d.screen_height = d.screen_height / dpi_scale * factor;
-        d.dpi_scale = factor as _;
+    let display: &mut WaylandPayload = &mut *(data as *mut _);
+    if let Some(entry) = display.output_scales.iter_mut().find(|(o, _)| *o == output) {
+        entry.1 = factor;
+    } else {
+        display.output_scales.push((output, factor));
     }
+    recompute_scale_from_outputs(display);
+}
+
+unsafe extern "C" fn surface_handle_enter(
+    data: *mut std::ffi::c_void,
+    _surface: *mut wl_surface,
+    output: *mut wl_output,
+) {
+    let display: &mut WaylandPayload = &mut *(data as *mut _);
+    if !display.entered_outputs.contains(&output) {
+        display.entered_outputs.push(output);
+    }
+    recompute_scale_from_outputs(display);
+}
+
+unsafe extern "C" fn surface_handle_leave(
+    data: *mut std::ffi::c_void,
+    _surface: *mut wl_surface,
+    output: *mut wl_output,
+) {
+    let display: &mut WaylandPayload = &mut *(data as *mut _);
+    display.entered_outputs.retain(|o| *o != output);
+    recompute_scale_from_outputs(display);
+}
+
+unsafe extern "C" fn surface_handle_preferred_buffer_scale(
+    data: *mut std::ffi::c_void,
+    _surface: *mut wl_surface,
+    factor: core::ffi::c_int,
+) {
+    let display: &mut WaylandPayload = &mut *(data as *mut _);
+    apply_scale(display, factor);
 }
 
 unsafe extern "C" fn touch_handle_down(
@@ -904,7 +1003,7 @@ unsafe extern "C" fn registry_add_object(
                 registry,
                 name,
                 display.client.wl_compositor_interface,
-                3.min(version),
+                6.min(version),
             ) as _;
             assert!(!display.compositor.is_null());
             display.surface = wl_request_constructor!(
@@ -914,6 +1013,14 @@ unsafe extern "C" fn registry_add_object(
                 display.client.wl_surface_interface
             );
             assert!(!display.surface.is_null());
+            SURFACE_LISTENER.enter = surface_handle_enter;
+            SURFACE_LISTENER.leave = surface_handle_leave;
+            SURFACE_LISTENER.preferred_buffer_scale = surface_handle_preferred_buffer_scale;
+            (display.client.wl_proxy_add_listener)(
+                display.surface as _,
+                &SURFACE_LISTENER as *const _ as _,
+                display as *mut _ as _,
+            );
         }
         "wl_subcompositor" => {
             display.subcompositor = display.client.wl_registry_bind(
@@ -1103,6 +1210,8 @@ where
             keyboard_context: KeyboardContext::new(),
             drag_n_drop: Default::default(),
             update_requested: true,
+            output_scales: Vec::new(),
+            entered_outputs: Vec::new(),
         };
 
         let mut registry_listener = wl_registry_listener::dummy();
