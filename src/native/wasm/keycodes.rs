@@ -83,7 +83,7 @@ pub fn translate_keycode(keycode: i32) -> KeyCode {
         91 => KeyCode::LeftBracket,
         92 => KeyCode::Backslash,
         93 => KeyCode::RightBracket,
-        96 => KeyCode::Apostrophe,
+        96 => KeyCode::GraveAccent,
         256 => KeyCode::Escape,
         257 => KeyCode::Enter,
         258 => KeyCode::Tab,
