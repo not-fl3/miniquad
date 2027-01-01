@@ -54,6 +54,35 @@ const CFS_CANDIDATEPOS: DWORD = 0x0040;
 // ImmAssociateContextEx flags
 const IACE_DEFAULT: DWORD = 0x0010;
 
+// Gestures, which `winapi` doesn't declare.
+const WM_GESTURE: UINT = 0x0119;
+const GID_ZOOM: DWORD = 3;
+const GF_BEGIN: DWORD = 1;
+const GF_END: DWORD = 4;
+
+#[repr(C)]
+#[allow(non_snake_case)]
+struct GESTUREINFO {
+    cbSize: UINT,
+    dwFlags: DWORD,
+    dwID: DWORD,
+    hwndTarget: HWND,
+    ptsLocation: [i16; 2],
+    dwInstanceID: DWORD,
+    dwSequenceID: DWORD,
+    ullArguments: u64,
+    cbExtraArgs: UINT,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetGestureInfo(handle: *mut std::ffi::c_void, info: *mut GESTUREINFO) -> i32;
+    fn CloseGestureInfoHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+/// Between the fingers of a pinch that is going on.
+static mut LAST_ARG_DISTANCE: Option<u64> = None;
+
 // COMPOSITIONFORM structure
 #[repr(C)]
 #[allow(non_snake_case)]
@@ -570,6 +599,27 @@ unsafe extern "system" fn win32_wndproc(
         WM_MOUSEHWHEEL => {
             event_handler.mouse_wheel_event((HIWORD(wparam as _) as i16) as f32, 0.0);
         }
+
+        WM_GESTURE => {
+            let mut gesture_info: GESTUREINFO = std::mem::zeroed();
+            gesture_info.cbSize = std::mem::size_of::<GESTUREINFO>() as u32;
+
+            // DefWindowProc handles all others, and closes the handle.
+            if GetGestureInfo(lparam as _, &mut gesture_info) != 0 && gesture_info.dwID == GID_ZOOM {
+                let distance = gesture_info.ullArguments;
+                if gesture_info.dwFlags & GF_BEGIN == 0 {
+                    if let Some(old_distance) = LAST_ARG_DISTANCE.filter(|old| *old > 0) {
+                        // The same scale as the magnification on macOS.
+                        event_handler.raw_gesture_zoom(distance as f32 / old_distance as f32 - 1.0);
+                    }
+                }
+                let is_over = gesture_info.dwFlags & GF_END != 0;
+                LAST_ARG_DISTANCE = if is_over { None } else { Some(distance) };
+                CloseGestureInfoHandle(lparam as _);
+                return 0;
+            }
+        }
+
         WM_CHAR => {
             let chr = wparam as u32;
             let repeat = !!(lparam & 0x40000000) != 0;

@@ -173,6 +173,10 @@ pub trait EventHandler {
     fn draw(&mut self);
     fn resize_event(&mut self, _width: f32, _height: f32) {}
     fn mouse_motion_event(&mut self, _x: f32, _y: f32) {}
+    /// A step of a pinch: how much larger the distance between the fingers got, as a part of it.
+    /// Only on Windows.
+    fn raw_gesture_zoom(&mut self, _delta: f32) {}
+
     fn mouse_wheel_event(&mut self, _x: f32, _y: f32) {}
     fn mouse_button_down_event(&mut self, _button: MouseButton, _x: f32, _y: f32) {}
     fn mouse_button_up_event(&mut self, _button: MouseButton, _x: f32, _y: f32) {}
